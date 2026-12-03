@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+# 个人数据一律不进仓库：知识库、声纹、录音、配置都在 ~/.local/share/assistant/
+knowledge/
+*.wav
+*.npz
+*.npy
+config.json

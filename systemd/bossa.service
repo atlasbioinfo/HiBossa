@@ -1,0 +1,17 @@
+[Unit]
+Description=Bossa：常驻语音助理（黑屏休眠，Hi Bossa 唤醒，Bye Bossa 休眠，退出要密码）
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Environment=PYTHONUNBUFFERED=1
+# 不让系统睡眠（睡着了就听不到 Hi Bossa），也不让 GNOME 空闲锁屏盖住这张脸；关屏由程序自己做
+ExecStart=/usr/bin/systemd-inhibit --what=sleep:idle:handle-lid-switch --who=Bossa --why=睡着了就听不到唤醒词 --mode=block \
+  /usr/bin/gnome-session-inhibit --inhibit idle:suspend %h/.local/bin/assistant --bossa
+# 输对密码正常退出（返回 0）就不再拉起；崩溃才重启
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

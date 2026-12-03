@@ -1,0 +1,9 @@
+openai
+rich
+prompt_toolkit
+sherpa-onnx
+numpy
+pygame
+pypinyin
+fastembed
+ddgs

@@ -1,0 +1,15 @@
+[Unit]
+Description=vLLM local model server for the desktop assistant (Qwen3-4B-AWQ)
+
+[Service]
+Environment=HF_HUB_OFFLINE=1
+ExecStart=/usr/bin/systemd-inhibit --what=sleep:idle:handle-lid-switch --who=Bossa --why=睡眠会让显卡上的模型崩溃 --mode=block %h/vllm-env/bin/vllm serve Qwen/Qwen3-4B-AWQ \
+  --served-model-name assistant --dtype half \
+  --max-model-len 6144 --max-num-seqs 4 --gpu-memory-utilization 0.88 \
+  --host 127.0.0.1 --port 8011 \
+  --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
