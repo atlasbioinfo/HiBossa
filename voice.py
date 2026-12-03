@@ -3,6 +3,7 @@
 链路：arecord → Silero VAD（断句）→ SenseVoice（识别）→ assistant.answer → MeloTTS（合成）→ aplay
 助理说话时暂停收音，避免它听到自己的声音。
 """
+import os
 import queue
 import re
 import subprocess
@@ -101,6 +102,19 @@ def loudness(samples):
 SENT_END = re.compile(r"[。！？!?；;\n]")
 
 
+EMOTION_TAG = re.compile(r"\s*〔([^〕]{1,6})〕\s*")
+
+
+def guess_emotion(text):
+    """模型没写表情标记时，从措辞里猜一个。"""
+    for name, words in (("sorry", "抱歉|对不起|不好意思|很遗憾|sorry"), ("happy", "哈哈|太好了|恭喜|真棒|好消息|不客气|great|congrat"),
+                        ("worried", "小心|注意安全|危险|警告|恐怕|糟糕"), ("surprised", "居然|竟然|没想到|哇|wow"),
+                        ("curious", "你是说|能再说|是指|哪一个|什么意思")):
+        if re.search(words, text, re.I):
+            return name
+    return ""
+
+
 def speakable(text):
     """去掉不适合朗读的东西（代码块、markdown 符号、网址、表情）。"""
     text = re.sub(r"```.*?(```|$)", "", text, flags=re.S)
@@ -111,11 +125,15 @@ def speakable(text):
 
 
 class Speaker:
-    """按句合成并播放。合成和播放各一个线程，播上一句时已在合成下一句。"""
+    """按句合成并播放。合成和播放各一个线程，播上一句时已在合成下一句。
+    stop() 随时打断：正在播的那句立刻掐掉，排队的、正在合成的都作废（靠 gen 这个代数来认）。"""
 
-    def __init__(self, tts):
+    def __init__(self, tts, speed=1.0):
         self.tts = tts
+        self.speed = speed
         self.buf = ""
+        self.fresh = True    # 这次回答还没开口：第一段切短一点，尽快出声
+        self.gen = 0
         self.text_q = queue.Queue()
         self.audio_q = queue.Queue()
         self.player = None
@@ -127,11 +145,17 @@ class Speaker:
         self.buf += piece
         while True:
             m = SENT_END.search(self.buf)
-            if not m and len(self.buf) > 45 and "，" in self.buf:
-                cut = self.buf.rindex("，") + 1
-            elif m:
-                cut = m.end()
-            else:
+            cut = m.end() if m else None
+            if self.fresh:   # 第一段：遇到第一个逗号就先说，不等整句（长句整句合成要好几秒）
+                c = re.search(r"[，,、：:]", self.buf[6:])
+                if c and (cut is None or 6 + c.end() < cut):
+                    cut = 6 + c.end()
+            width = sum(2 if ord(ch) > 0x2e80 else 1 for ch in self.buf)   # 汉字算两格
+            if (cut is None or cut > 60) and width > 56:   # 句子太长：在逗号处先切一段去合成，免得两句之间干等
+                c = [k.end() for k in re.finditer(r"[，,；;：:]\s?", self.buf) if k.end() > 8]
+                if c:
+                    cut = c[-1] if cut is None else min(cut, c[-1])
+            if cut is None:
                 return
             self._say(self.buf[:cut])
             self.buf = self.buf[cut:]
@@ -139,6 +163,7 @@ class Speaker:
     def flush(self):
         self._say(self.buf)
         self.buf = ""
+        self.fresh = True
 
     def say(self, text):
         self._say(text)
@@ -146,15 +171,18 @@ class Speaker:
     def _say(self, text):
         text = speakable(text)
         if re.search(r"[\w一-鿿]", text):
-            self.text_q.put(text)
+            self.fresh = False
+            self.text_q.put((self.gen, text))
 
     def _synth(self):
         while True:
-            text = self.text_q.get()
+            gen, text = self.text_q.get()
             try:
-                audio = self.tts.generate(text, sid=0, speed=1.0)
-                pcm = (np.clip(np.asarray(audio.samples, dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
-                self.audio_q.put((audio.sample_rate, pcm))
+                if gen == self.gen:
+                    audio = self.tts.generate(text, sid=0, speed=self.speed)
+                    pcm = (np.clip(np.asarray(audio.samples, dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
+                    if gen == self.gen:
+                        self.audio_q.put((gen, audio.sample_rate, pcm))
             except Exception as e:
                 console.print(f"[red]语音合成出错：{e}[/red]")
             finally:
@@ -162,12 +190,13 @@ class Speaker:
 
     def _play(self):
         while True:
-            rate, pcm = self.audio_q.get()
+            gen, rate, pcm = self.audio_q.get()
             try:
-                self.player = subprocess.Popen(["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"],
-                                               stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                self.now = (np.frombuffer(pcm, dtype="<i2"), rate, time.time())
-                self.player.communicate(pcm)
+                if gen == self.gen:
+                    self.player = subprocess.Popen(["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"],
+                                                   stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    self.now = (np.frombuffer(pcm, dtype="<i2"), rate, time.time())
+                    self.player.communicate(pcm)
             except Exception as e:
                 console.print(f"[red]播放出错：{e}[/red]")
             finally:
@@ -187,24 +216,30 @@ class Speaker:
             return 0.0
         return min(1.0, float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 6000)
 
-    def wait(self):
-        """等所有排队的话说完。"""
-        self.text_q.join()
-        self.audio_q.join()
+    def busy(self):
+        return self.text_q.unfinished_tasks > 0 or self.audio_q.unfinished_tasks > 0
+
+    def wait(self, cancelled=None):
+        """等所有排队的话说完。cancelled() 变真就立刻停嘴，返回 False。"""
+        while self.busy():
+            if cancelled and cancelled():
+                self.stop()
+                return False
+            time.sleep(0.03)
+        return True
 
     def stop(self):
-        for q in (self.text_q, self.audio_q):
-            while True:
-                try:
-                    q.get_nowait()
-                    q.task_done()
-                except queue.Empty:
-                    break
-        if self.player:
-            self.player.kill()
+        self.gen += 1
+        self.buf = ""
+        self.fresh = True
+        player = self.player
+        if player:
+            try:
+                player.kill()
+            except OSError:
+                pass
 
 
-# ---------------------------------------------------------------- 收音
 class HighPass:
     """减去滑动平均的高通滤波（约 100Hz 以下衰减）。
 
@@ -231,10 +266,43 @@ def _die_with_parent():
     ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
 
 
+EC_SOURCE = "bossa_ec_source"
+_ec_proc = None
+
+
+def start_echo_cancel():
+    """让 PipeWire 造一个“消掉了扬声器回声”的虚拟麦克风（WebRTC 回声消除，参考信号取默认输出的监听口）。
+    有了它，Bossa 说话时麦克风可以一直开着，用户一开口就能打断。成功返回 True。模块随本进程退出而卸载。"""
+    global _ec_proc
+
+    def present():
+        r = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True)
+        return EC_SOURCE in r.stdout
+
+    try:
+        if present():
+            return True
+        args = ('{ library.name=aec/libspa-aec-webrtc monitor.mode=true capture.props={ node.name=bossa_ec_capture } '
+                'source.props={ node.name=%s node.description="Bossa mic (echo cancelled)" } '
+                'aec.args={ webrtc.gain_control=false webrtc.noise_suppression=true webrtc.extended_filter=true } }' % EC_SOURCE)
+        _ec_proc = subprocess.Popen(["pw-cli", "-m", "load-module", "libpipewire-module-echo-cancel", args], stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent)
+        for _ in range(30):
+            time.sleep(0.1)
+            if present():
+                return True
+    except OSError:
+        pass
+    return False
+
+
 class Mic:
     """后台线程持续读麦克风并做 VAD，把说完的每一句（float32 数组）放进 self.segments。"""
 
-    def __init__(self):
+    def __init__(self, source=None):
+        self.source = source   # PipeWire 节点名；None = 系统默认麦克风
+        self.speech_run = 0.0  # VAD 已经连续判定“有人在说话”多少秒、其间最大的音量：用来发现用户插话
+        self.speech_peak = 0.0
         self.vad, self.window = load_vad()
         self.segments = queue.Queue()
         self.muted = True
@@ -244,7 +312,8 @@ class Mic:
         self.noise = 0.0       # 没人说话时的环境底噪（慢慢跟踪）
         self.hp = HighPass()
         self.proc = subprocess.Popen(["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent)
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=_die_with_parent,
+                                     env=dict(os.environ, PIPEWIRE_NODE=source) if source else None)
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -262,11 +331,16 @@ class Mic:
                 self._reset = False
             if self.muted:
                 self.hearing = False
+                self.speech_run = self.speech_peak = 0.0
                 continue
             self.vad.accept_waveform(x)
             self.hearing = self.vad.is_speech_detected()
-            if not self.hearing:
-                rms = float(np.sqrt(np.mean(x * x)))
+            rms = float(np.sqrt(np.mean(x * x)))
+            if self.hearing:
+                self.speech_run += len(x) / RATE
+                self.speech_peak = max(self.speech_peak, rms)
+            else:
+                self.speech_run = self.speech_peak = 0.0
                 self.noise = rms if self.noise == 0 else 0.99 * self.noise + 0.01 * rms
             while not self.vad.empty():
                 self.segments.put(np.array(self.vad.front.samples, dtype=np.float32))
@@ -293,6 +367,8 @@ MAX_GATE = 0.045     # 门槛上限。实测对着电脑正常说话是 0.047~0.
 SPEECH_LANGS = {"zh", "en", "yue"}
 SLEEP = "【休眠】"    # 大模型判断“用户在道别”时输出它
 IGNORE = "【忽略】"   # 大模型判断“这句不是对我说的”时输出它，见 assistant.VOICE_RULES
+BARGE_SECONDS = 0.25  # Bossa 说话时，麦克风里连续这么久有人声、且音量过 BARGE_LOUD，就算用户插话
+BARGE_LOUD = 0.02
 KEEP_DEBUG = 200     # 保留最近多少段录音供排查
 
 YES = re.compile(r"可以|好|行|是的|对|确认|执行|同意|允许|没问题|yes|ok|sure", re.I)
@@ -305,6 +381,8 @@ CONFIG = core.DATA / "config.json"
 DEFAULT_CONFIG = {
     "exit_password_sha256": "d9618d7a54484a367e528623ab98a9e3cc7b86c7c3f937ca3bc6f1088d9d9d7a",   # 退出常驻界面的密码（存的是 SHA-256，出厂密码是 bossa）；改密码：assistant --set-password
     "sleep_model_minutes": 10,     # 休眠超过这么多分钟就把显卡上的大模型也停掉省电（唤醒要多等一分钟左右）；0 = 一直留着
+    "echo_cancel": True,           # 回声消除：开着才能在 Bossa 说话时用声音打断它
+    "tts_speed": 1.1,              # 说话速度
     "guest_mode": False,           # 访客模式总开关。关着时（默认）界面一启动就是完整功能，下面三项不起作用
     "wake_words": ["芝麻开门"],     # 说出其中任何一个：解锁全部功能（操作电脑、记忆）
     "lock_words": ["锁定助理"],     # 说出其中任何一个：立刻回到访客模式
@@ -354,6 +432,10 @@ def find_phrase(text, phrases):
             if len(wrong) <= slack and all(rhyme(a) == rhyme(b) for a, b in wrong):
                 return chars[i + len(want):] if chars is not None else ""
     return None
+
+
+class EditRequest(Exception):
+    """用户在界面上点开了修改框。"""
 
 
 def is_real_speech(text):
@@ -407,20 +489,25 @@ def run(ui=None, res=None):
     ui = ui if ui is not None else {}
     ui.update(mode="loading", user="", reply="", tool="", confirm=None)
     import wake   # 这里才导入：wake 也要用本模块
+    cfg = load_config()
     if res:   # 常驻模式（wake.bossa）：模型、麦克风、扬声器由外面建好并反复使用，说再见后回到休眠而不是退出
-        asr, mic, spk = res["asr"], res["mic"], res["spk"]
+        asr, mic, spk = res["asr"], res.get("talk_mic") or res["mic"], res["spk"]
     else:
         asr, tts = load_asr(), load_tts()
-        mic, spk = Mic(), Speaker(tts)
+        mic = Mic(EC_SOURCE if cfg["echo_cancel"] and start_echo_cancel() else None)
+        spk = Speaker(tts, cfg["tts_speed"])
         time.sleep(2.5)
     ui.update(mic=mic, spk=spk)
+    barge_ok = mic.source == EC_SOURCE   # 没有回声消除就不能边说边听（会听到自己），只能点屏幕 / 按空格打断
     if mic.level > 0.15:
         console.print("[yellow]⚠ 麦克风信号很强（可能在削波），识别会变差。"
                       "可调低输入音量：wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.3[/yellow]")
 
-    def listen(timeout=None, short_ok=False):
-        """听一句话并返回识别文本；超时返回 None。short_ok：在等“可以/不要”这种很短的回答，放宽过滤。"""
-        mic.unmute()
+    def listen(timeout=None, short_ok=False, keep=False):
+        """听一句话并返回识别文本；超时返回 None。short_ok：在等“可以/不要”这种很短的回答，放宽过滤。
+        keep：用户是插话打断的，他那句话已经录了一半，接着听，不要清空。"""
+        if not keep:
+            mic.unmute()
         ui["mode"] = "listening"
         deadline = time.time() + timeout if timeout else None
         try:
@@ -430,6 +517,8 @@ def run(ui=None, res=None):
                 except queue.Empty:
                     if ui.get("quit"):
                         raise KeyboardInterrupt
+                    if ui.get("editing") and not short_ok:
+                        raise EditRequest
                     if deadline and time.time() > deadline and not mic.vad.is_speech_detected():
                         return None
                     continue
@@ -486,16 +575,54 @@ def run(ui=None, res=None):
         if text:
             spk.say(text)
         spk.flush()
-        spk.wait()
-        time.sleep(0.5)   # 等扬声器余音散掉再开麦
+        done = spk.wait(lambda: core.state["cancel"])
+        if done:
+            time.sleep(0.15 if barge_ok else 0.5)   # 等扬声器余音散掉再开麦（有回声消除时几乎不用等）
+        return done
+
+    # ---- 打断：回答（生成 + 朗读）期间有个小线程盯着三件事——用户开口、点屏幕 / 按空格、点开修改框
+    turn = {"on": False, "why": "", "alive": True}
+
+    def arm():
+        said.update(raw="", started=False)
+        ui["emotion"] = ("", 0)
+        ui.pop("stop", None)
+        turn.update(on=True, why="")
+        if barge_ok:
+            mic.unmute()
+
+    def watcher():
+        while turn["alive"] and not ui.get("quit"):
+            time.sleep(0.04)
+            if not turn["on"]:
+                continue
+            why = ""
+            if ui.pop("stop", None):
+                why = "点击"
+            elif ui.get("editing"):
+                why = "修改"
+            elif barge_ok and not mic.muted and mic.speech_run >= BARGE_SECONDS and mic.speech_peak >= BARGE_LOUD:
+                why = "插话"
+            if why:
+                turn.update(on=False, why=why)
+                core.state["cancel"] = True
+                spk.stop()
+                if why != "修改":
+                    ui["event"] = ("surprised", time.time())   # 被打断：愣一下
+
+    threading.Thread(target=watcher, daemon=True).start()
 
     def voice_confirm(title, detail):
         console.print(f"\n[yellow]⚠ {title}[/yellow]\n  [bold]{detail}[/bold]", markup=True)
         ui["confirm"] = f"{title}{detail}"
+        turn["on"] = False   # 确认的问答期间不算打断
+        mic.mute()
         try:
             return ask_confirm()
         finally:
             ui["confirm"] = None
+            if not core.state["cancel"]:
+                arm()
 
     def ask_confirm():
         spk.flush()
@@ -510,20 +637,51 @@ def run(ui=None, res=None):
         speak_and_wait("没有得到确认，我先不执行。")
         return False
 
+    said = {"raw": "", "started": False}   # 这次回答：开头可能有个表情标记〔开心〕，摘下来给脸用，不念也不显示
+
     def on_text(piece):
+        if not said["started"]:
+            said["raw"] += piece
+            raw = said["raw"].lstrip()
+            if raw.startswith("〔") and "〕" not in raw and len(raw) < 10:
+                return   # 标记还没写完
+            m = EMOTION_TAG.match(raw)
+            if m:
+                import face
+                ui["emotion"] = (face.EMOTION_TAGS.get(m.group(1), "calm"), time.time() + 3600)
+                piece = raw[m.end():]
+            else:
+                piece = raw
+            said["started"] = True
         ui["reply"] += piece
+        if ui.get("emotion", ("",))[0] in ("", "calm") and len(ui["reply"]) < 80:
+            guess = guess_emotion(ui["reply"])
+            if guess:
+                ui["emotion"] = (guess, time.time() + 3600)
         if not ui["reply"].lstrip().startswith(("【", "忽")):   # 可能是【忽略】：先别念出来
             spk.feed(piece)
 
     def on_tool(name, shown):
         ui["tool"] = f"{name}  {shown}"[:120]
 
-    core.state.update(voice=True, think=False, on_text=on_text, on_tool=on_tool, confirm_fn=voice_confirm)
+    def wait_edit():
+        """修改框开着：停下来等用户改完。返回 {"text": 改好的话或空, "replace": 是不是在改上一句}。"""
+        mic.mute()
+        ui["mode"] = "listening"
+        while "edit_result" not in ui:
+            if ui.get("quit"):
+                raise KeyboardInterrupt
+            time.sleep(0.05)
+        ui["editing"] = False
+        return ui.pop("edit_result")
+
+    core.state.update(voice=True, think=False, cancel=False, on_text=on_text, on_tool=on_tool, confirm_fn=voice_confirm)
     console.print("[bold green]语音助理已就绪[/bold green]：直接说话，说完停一下我就回答。"
                   "说“再见”或按 Ctrl-C 退出。", markup=True)
+    ui["emotion"] = ("happy", time.time())
     speak_and_wait("我在，请说。")
     history = []
-    cfg = load_config()
+    last = {"mark": 0, "text": ""}   # 上一句话从对话记录的哪里开始：改写时从这里截掉重来
     guest_mode = bool(cfg.get("guest_mode"))   # 访客模式目前停用：只在主人在场时用，由“Hi Bossa”+声纹启动（见 wake.py）
     core.state["guest"] = guest_mode
     ui["guest_mode"] = guest_mode
@@ -536,13 +694,32 @@ def run(ui=None, res=None):
         core.state["guest"] = locked
         ui["unlocked_until"] = 0.0 if locked else time.time() + cfg["unlock_minutes"] * 60
 
+    keep = False      # 上一轮是被插话打断的：那句话已经在录了
+    pending = None    # 用户在修改框里打好的一句话
     try:
         while True:
-            console.print("[dim]🎤 正在听…[/dim]")
-            text = listen()
+            typed = False
+            if ui.get("editing"):
+                r = wait_edit()
+                keep = False
+                if not r["text"].strip():
+                    continue
+                if r["replace"]:
+                    del history[last["mark"]:]   # 丢掉听错的那一句和它的回答，按改好的重来
+                pending = r["text"].strip()
+            if pending is not None:
+                text, pending, typed = pending, None, True
+            else:
+                console.print("[dim]🎤 正在听…[/dim]")
+                try:
+                    text = listen(keep=keep)
+                except EditRequest:
+                    continue
+                finally:
+                    keep = False
             if guest_mode and not core.state["guest"] and time.time() > ui["unlocked_until"]:
                 set_locked(True)   # 解锁超时
-            ui.update(user=text, reply="", tool="")
+            ui.update(user=text, reply="", tool="", mode="thinking")
             console.print(f"[bold]你>[/bold] {text}", markup=True)
             if not guest_mode:
                 pass
@@ -562,7 +739,7 @@ def run(ui=None, res=None):
                 text = rest   # 口令后面直接跟了指令：接着执行
             elif guest_mode and not core.state["guest"]:
                 ui["unlocked_until"] = time.time() + cfg["unlock_minutes"] * 60   # 主人还在用，顺延
-            if bare(text) in BYE or wake.is_bye(text):
+            if bare(text) in BYE or (not typed and wake.is_bye(text)):
                 ui["user"] = "Bye Bossa"
                 speak_and_wait("再见。")
                 break
@@ -572,23 +749,34 @@ def run(ui=None, res=None):
                 continue
             console.print("[bold magenta]助理>[/bold magenta] ", end="", markup=True)
             mark = len(history)
+            last.update(mark=mark, text=text)
+            core.state["cancel"] = False
+            arm()
             try:
                 core.answer(history, text)
-                if IGNORE in ui["reply"] or "忽略" in ui["reply"][:6]:   # 模型认为这句不是对它说的：不出声，也不记入对话
-                    del history[mark:]
-                    spk.buf = ""
-                    ui.update(user="", reply="")
-                    console.print("[dim]  （没理会：模型判断不是对它说的）[/dim]")
-                    continue
-                if SLEEP in ui["reply"] or "休眠" in ui["reply"][:6]:   # 模型听出用户要走了
-                    spk.buf = ""
-                    ui["reply"] = ""
-                    speak_and_wait("再见。")
-                    break
+                if not core.state["cancel"]:
+                    if IGNORE in ui["reply"] or "忽略" in ui["reply"][:6]:   # 模型认为这句不是对它说的：不出声，也不记入对话
+                        turn["on"] = False
+                        mic.mute()
+                        del history[mark:]
+                        spk.buf = ""
+                        ui.update(user="", reply="")
+                        last.update(mark=len(history), text="")
+                        console.print("[dim]  （没理会：模型判断不是对它说的）[/dim]")
+                        continue
+                    if SLEEP in ui["reply"] or "休眠" in ui["reply"][:6]:   # 模型听出用户要走了
+                        turn["on"] = False
+                        mic.mute()
+                        spk.buf = ""
+                        ui["reply"] = ""
+                        speak_and_wait("再见。")
+                        break
             except core.APIError as e:   # 包括连不上，以及电脑睡眠唤醒后推理引擎崩掉
+                turn["on"] = False
+                mic.mute()
                 console.print(f"[red]模型服务出错（{type(e).__name__}），正在恢复…[/red]")
                 spk.stop()
-                spk.buf = ""
+                core.state["cancel"] = False
                 ui.update(mode="loading", reply="")
                 speak_and_wait("我的大脑断线了，稍等一分钟，我重新启动一下。")
                 core.ensure_server()
@@ -596,12 +784,24 @@ def run(ui=None, res=None):
                 speak_and_wait("好了，请再说一遍。")
                 continue
             speak_and_wait()
+            if ui.get("emotion", ("",))[0]:
+                ui["emotion"] = (ui["emotion"][0], time.time())   # 说完后表情再留两三秒
+            turn["on"] = False
+            why = turn["why"]
+            core.state["cancel"] = False
+            if why:
+                console.print(f"\n[dim]  （被打断：{why}）[/dim]")
+            if why == "插话":
+                keep = True      # 麦克风不关：他正在说的这句就是下一句
+            else:
+                mic.mute()
     except KeyboardInterrupt:
         console.print("\n已退出语音模式。")
     finally:
+        turn.update(on=False, alive=False)
         spk.stop()
         mic.mute()
-        core.state.update(on_text=None, on_tool=None, confirm_fn=None)
+        core.state.update(cancel=False, on_text=None, on_tool=None, confirm_fn=None)
         if not res:
             mic.close()
             ui["mode"] = "done"

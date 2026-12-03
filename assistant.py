@@ -31,7 +31,8 @@ client = OpenAI(base_url=BASE_URL, api_key="local")
 # on_text / confirm_fn：语音模式用的钩子（朗读回答、语音确认）
 # guest：访客模式（语音里没说口令时）——只聊天，不给工具、不带主人的记忆
 state = {"auto": False, "think": False, "interactive": True, "voice": False, "guest": False,
-         "on_text": None, "on_tool": None, "confirm_fn": None, "turn": {"web": False, "private": False}}
+         "on_text": None, "on_tool": None, "confirm_fn": None, "turn": {"web": False, "private": False},
+         "cancel": False}   # cancel：语音模式里用户打断了（开口、点屏幕、要改字），正在生成的回答立刻停
 
 # ---------------------------------------------------------------- 安全策略
 # 永远拒绝：提权，以及明显的灾难性命令
@@ -248,6 +249,8 @@ VOICE_RULES = """
 不要念出很长的路径、命令或数字串，概括着说就行。
 麦克风一直开着，会录到杂音、别人的谈话、电视声。如果这句话没有意义、残缺不全，或者明显不是在对你说话，
 就只输出【忽略】这四个字符，其他什么都不要说，更不要反问“你说什么”。只有确实是对你说的话才回答。
+你有一张脸。回答的最开头可以写一个表情标记来配合这句话的情绪，只能从这几个里选：〔开心〕〔好奇〕〔惊讶〕〔抱歉〕〔担心〕〔得意〕〔害羞〕〔平静〕。
+标记只写在开头、只写一个，后面直接接要说的话；平平常常的回答用〔平静〕或者不写。
 如果用户是在向你道别、说他要走了或让你休息（比如“Bye Bossa”“我走了”“你去睡吧”），就只输出【休眠】这四个字符。
 """
 GUEST_PROMPT = """你是一台电脑上的语音助理，现在处于访客模式，任何人都可以和你聊天。
@@ -316,6 +319,9 @@ def stream_once(messages):
         extra_body={"chat_template_kwargs": {"enable_thinking": state["think"]}})
     raw, printed, thinking = "", 0, False
     for chunk in stream:
+        if state["cancel"]:
+            stream.close()
+            break
         if not chunk.choices:
             continue
         d = chunk.choices[0].delta
@@ -357,8 +363,8 @@ def stream_once(messages):
             calls.append({"name": obj.get("name", ""), "args": obj.get("arguments") or {}})
         except (json.JSONDecodeError, AttributeError):
             calls.append({"name": "", "args": None})
-    if state["guest"]:
-        calls = []   # 即使模型自己写出了工具调用的文字，访客模式下也绝不执行
+    if state["guest"] or state["cancel"]:
+        calls = []   # 访客模式绝不执行工具；被打断时话没说完，也不执行
     return text, calls
 
 
@@ -416,6 +422,9 @@ def answer(history, user_text):
                 continue
             console.print(f"[red]请求出错：{e}[/red]")
             return
+        if state["cancel"]:
+            history.append({"role": "assistant", "content": (text + "……（说到这里被用户打断了）") if text else "（还没开口就被用户打断了）"})
+            return
         msg = {"role": "assistant", "content": text or None}
         if calls:
             msg["tool_calls"] = [{"id": f"call_{i}", "type": "function",
@@ -431,7 +440,10 @@ def answer(history, user_text):
                 history.append({"role": "tool", "tool_call_id": tc["id"], "content": "重复调用已被中止。"})
                 console.print("[yellow]（助理在重复同一个操作，已中止。换个说法再试试。）[/yellow]")
                 return
-            history.append({"role": "tool", "tool_call_id": tc["id"], "content": call_tool(c)})
+            history.append({"role": "tool", "tool_call_id": tc["id"],
+                            "content": "被用户打断，没有执行。" if state["cancel"] else call_tool(c)})
+        if state["cancel"]:
+            return
     console.print("[yellow]（已达到单次提问的工具调用上限，先停在这里。）[/yellow]")
 
 

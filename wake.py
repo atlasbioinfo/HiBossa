@@ -269,7 +269,12 @@ def sleep_until_called(ui, res):
 def bossa(ui):
     """常驻主循环（在 face.py 的后台线程里跑）。"""
     ui.update(mode="loading", user="", reply="", tool="", confirm=None)
-    res = {"asr": voice.load_asr(), "spkm": voice.load_spk(), "mic": voice.Mic(), "spk": voice.Speaker(voice.load_tts())}
+    cfg = voice.load_config()
+    res = {"asr": voice.load_asr(), "spkm": voice.load_spk(), "mic": voice.Mic(),
+           "spk": voice.Speaker(voice.load_tts(), cfg["tts_speed"])}
+    # 唤醒用原始麦克风（声纹是用它录的）；对话用消掉回声的那一路，这样 Bossa 说话时也能听见用户插话
+    if cfg["echo_cancel"] and voice.start_echo_cancel():
+        res["talk_mic"] = voice.Mic(voice.EC_SOURCE)
     ui.update(mic=res["mic"], spk=res["spk"])
     time.sleep(2.5)
     if load_owner() is None:
