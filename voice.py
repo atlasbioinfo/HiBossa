@@ -41,10 +41,11 @@ def load_vad():
     return sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=60), cfg.silero_vad.window_size
 
 
-def load_asr():
+def load_asr(language="auto"):
+    """language="zh"：强制按中文识别。很短的话（一句“可以”）让模型自己猜语种时常被猜成日语，变成“はい”。"""
     return sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(ASR_DIR / "model.int8.onnx"), tokens=str(ASR_DIR / "tokens.txt"),
-        num_threads=4, use_itn=True, language="auto")
+        num_threads=4, use_itn=True, language=language)
 
 
 def load_tts():
@@ -401,7 +402,7 @@ BARGE_FRAMES = 6
 BARGE_LOUD = 0.012
 KEEP_DEBUG = 200     # 保留最近多少段录音供排查
 
-YES = re.compile(r"可以|好|行|是的|对|确认|执行|同意|允许|没问题|yes|ok|sure", re.I)
+YES = re.compile(r"可以|好|行|是的|对|嗯|确认|执行|同意|允许|没问题|yes|yeah|ok|sure|はい", re.I)
 NO = re.compile(r"不|别|取消|算了|停|no\b|否", re.I)
 BYE = {"退出", "再见", "拜拜", "退出语音", "结束对话", "关闭助理"}
 NEW = {"清空对话", "新对话", "重新开始"}
@@ -528,6 +529,7 @@ def run(ui=None, res=None):
         spk = Speaker(tts, cfg["tts_speed"])
         time.sleep(2.5)
     ui.update(mic=mic, spk=spk)
+    asr_zh = (res or {}).get("asr_zh") or load_asr("zh")   # 只用来听“可以 / 不要”
     barge_ok = mic.source == EC_SOURCE   # 没有回声消除就不能边说边听（会听到自己），只能点屏幕 / 按空格打断
     if mic.level > 0.15:
         console.print("[yellow]⚠ 麦克风信号很强（可能在削波），识别会变差。"
@@ -549,6 +551,8 @@ def run(ui=None, res=None):
                         raise KeyboardInterrupt
                     if ui.get("editing") and not short_ok:
                         raise EditRequest
+                    if short_ok and "confirm_answer" in ui:   # 在屏幕上按了回车 / Esc
+                        return "可以" if ui.pop("confirm_answer") else "不要"
                     if deadline and time.time() > deadline and not mic.vad.is_speech_detected():
                         return None
                     continue
@@ -574,7 +578,9 @@ def run(ui=None, res=None):
             why = "声音太小"
         else:
             text, lang = recognize(asr, seg)
-            if short_ok:   # 等确认时，一个“好”“行”也算数
+            if short_ok:   # 等确认时，一个“好”“行”也算数；自动语种没听出来就按中文再认一遍
+                if not (YES.search(text) or NO.search(text)):
+                    text, lang = recognize(asr_zh, seg)
                 why = "" if (YES.search(text) or NO.search(text)) else "不是可以或不要"
             elif wake.is_bye(text):   # “Bye Bossa” 常被识别成日文假名，别让下面的语种过滤挡掉
                 why = ""
@@ -663,6 +669,7 @@ def run(ui=None, res=None):
 
     def ask_confirm():
         spk.flush()
+        ui.pop("confirm_answer", None)
         for prompt in ("我要执行一个会改动电脑的操作，内容显示在屏幕上。可以吗？", "没听清，请说可以，或者不要。"):
             speak_and_wait(prompt)
             reply = listen(timeout=15, short_ok=True)

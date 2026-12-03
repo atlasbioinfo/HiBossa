@@ -354,7 +354,7 @@ class Face:
         elif ui.get("confirm"):
             for line in self.wrap(ui["confirm"], self.font, width, 3):
                 rows.append((line, self.font, WARN))
-            rows.append(("说“可以”或“不要”", self.small, DIM))
+            rows.append(("说“可以”或“不要”   ·   也可以按 回车 / Esc", self.small, DIM))
         else:
             if ui.get("user"):
                 rows.append((self.wrap("你：" + ui["user"], self.small, width, 1)[0], self.small, DIM))
@@ -569,6 +569,9 @@ def main(target=None, kiosk=False):
                         close_editor(editor.text)
                     else:
                         editor.key(ev)
+                elif pw is None and ui.get("confirm") and ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_y,
+                                                                     pygame.K_ESCAPE, pygame.K_n):
+                    ui["confirm_answer"] = ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_y)
                 elif pw is None and ev.key == pygame.K_SPACE and awake:
                     ui["stop"] = True
                 elif not kiosk:
