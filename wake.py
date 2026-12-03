@@ -220,9 +220,10 @@ def _write_log(line):
 def _model_up():
     try:
         with urllib.request.urlopen(core.BASE_URL.rsplit("/v1", 1)[0] + "/health", timeout=3) as r:
-            return r.status == 200
+            ok = r.status == 200
     except OSError:
         return False
+    return ok and subprocess.run(["systemctl", "--user", "is-active", core.SERVICE], capture_output=True, text=True).stdout.strip() == "active"
 
 
 def sleep_until_called(ui, res):
@@ -230,18 +231,19 @@ def sleep_until_called(ui, res):
     asr, spkm, mic = res["asr"], res["spkm"], res["mic"]
     E, meta = load_owner()
     threshold, known = float(meta["threshold"]), {norm(t) for t in meta["texts"]}
-    stop_after = voice.load_config()["sleep_model_minutes"] * 60
-    since, n = time.time(), 0
+    minutes = voice.load_config()["sleep_model_minutes"]
+    stop_at = None if minutes < 0 else time.time() + minutes * 60   # 到点把显卡上的大模型停掉；0 = 一休眠就停
+    n = 0
     ui.update(mode="sleeping", user="", reply="", tool="", error=None)
     mic.unmute()
     _write_log("休眠")
     while True:
         if ui.get("quit"):
             raise SystemExit
-        if stop_after and time.time() - since > stop_after:
-            stop_after = 0
-            subprocess.run(["systemctl", "--user", "stop", core.SERVICE], capture_output=True)
-            _write_log("休眠较久，已停掉大模型")
+        if stop_at is not None and time.time() >= stop_at:
+            stop_at = None
+            subprocess.run(["systemctl", "--user", "stop", "--no-block", core.SERVICE], capture_output=True)
+            _write_log("已停掉显卡上的大模型，下次唤醒时再加载")
         try:
             seg = mic.segments.get(timeout=1)
         except queue.Empty:
@@ -282,8 +284,10 @@ def bossa(ui):
     while not ui.get("quit") and load_owner() is not None:
         sleep_until_called(ui, res)
         ui["mode"] = "loading"
+        ui["loading_text"] = "正在醒来…"
         if not _model_up():
-            res["spk"].say("稍等，我正在醒来。")
+            ui["loading_text"] = "正在把模型加载到显卡，大约半分钟…"
+            res["spk"].say("稍等，我在加载模型，大概要半分钟。")
         try:
             core.ensure_server()
         except SystemExit as e:

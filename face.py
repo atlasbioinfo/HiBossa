@@ -350,11 +350,11 @@ class Face:
         if ui.get("error"):
             rows.append((ui["error"], self.font, WARN))
         elif mode == "loading":
-            rows.append(("正在醒来…", self.font, DIM))
+            rows.append((ui.get("loading_text") or "正在醒来…", self.font, DIM))
         elif ui.get("confirm"):
             for line in self.wrap(ui["confirm"], self.font, width, 3):
                 rows.append((line, self.font, WARN))
-            rows.append(("说“可以”或“不要”   ·   也可以按 回车 / Esc", self.small, DIM))
+            rows.append(("说 Yes 执行，说 No 取消   ·   也可以按 回车 / Esc", self.small, DIM))
         else:
             if ui.get("user"):
                 rows.append((self.wrap("你：" + ui["user"], self.small, width, 1)[0], self.small, DIM))
@@ -523,7 +523,7 @@ def main(target=None, kiosk=False):
     mouse_at = 0.0                 # 上次动鼠标的时间：动了才显示指针和“能点什么”的提示
     pw, pw_msg = None, ""          # pw 不是 None 表示密码框开着
     editor = None                  # 修改框
-    screen_off = grabbed = cursor = False
+    screen_off = grabbed = cursor = blanked = False
 
     def close_editor(text):
         nonlocal editor
@@ -606,19 +606,35 @@ def main(target=None, kiosk=False):
             sleeping = mode == "sleeping" and not ui.get("quit")
             want_off = sleeping and pw is None and now - last_input > 8
             if want_off != screen_off:
-                screen_power(not want_off)
+                # 关屏期间不能留着全屏窗口：gnome-shell 会对着关掉的显示器空转，一个核跑满、风扇狂转（实测 100% → 0%）。
+                # 所以关屏前缩成一个无边框小窗口，开屏前再变回全屏；反正屏幕是黑的，看不出来。
+                if want_off:
+                    screen = pygame.display.set_mode((320, 200), pygame.NOFRAME)
+                    screen.fill((0, 0, 0))
+                    pygame.display.flip()
+                    pygame.event.pump()
+                    screen_power(False)
+                else:
+                    screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                    screen.fill((0, 0, 0))
+                    pygame.display.flip()
+                    screen_power(True)
+                pygame.mouse.set_visible(False)
+                cursor = grabbed = False       # 窗口变过了，下面重新独占一次
                 screen_off = want_off
             if sleeping != grabbed:   # 休眠时独占键盘鼠标；醒着时放开，方便切到 Bossa 打开的窗口
                 pygame.event.set_grab(sleeping)
                 pygame.event.set_keyboard_grab(sleeping)
                 grabbed = sleeping
             ui["hint_until"] = last_input + 8 if now - started > 2 else 0
-        face.draw(screen, ui, captions=editor is None)
-        if editor:
-            editor.draw(screen, face)
-        if pw is not None:
-            face.password(screen, pw, pw_msg)
-        pygame.display.flip()
+        if not (screen_off and blanked):   # 显示器关着时不再送帧：否则 gnome-shell 等不到垂直同步会空转，一个核跑满、风扇狂转
+            face.draw(screen, ui, captions=editor is None)
+            if editor:
+                editor.draw(screen, face)
+            if pw is not None:
+                face.password(screen, pw, pw_msg)
+            pygame.display.flip()
+            blanked = screen_off
         clock.tick(5 if screen_off else 30)
         if ui.get("fatal") or ui.get("quit") or (ui.get("mode") == "done" and not ui.get("error")):
             done_at = done_at or time.time()

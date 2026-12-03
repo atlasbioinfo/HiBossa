@@ -402,8 +402,10 @@ BARGE_FRAMES = 6
 BARGE_LOUD = 0.012
 KEEP_DEBUG = 200     # 保留最近多少段录音供排查
 
-YES = re.compile(r"可以|好|行|是的|对|嗯|确认|执行|同意|允许|没问题|yes|yeah|ok|sure|はい", re.I)
-NO = re.compile(r"不|别|取消|算了|停|no\b|否", re.I)
+# 确认用的词。提示语让用户说 Yes / No，中文的“可以 / 不要”照样算数。
+# 没有“嗯”：识别器会把各种很短的声音（包括一声 No）都听成“嗯”，拿它当同意太危险。
+YES = re.compile(r"\byes\b|\byeah\b|\byep\b|\bok(ay)?\b|\bsure\b|イエス|いえす|はい|可以|好|行|是的|对|确认|执行|同意|允许|没问题", re.I)
+NO = re.compile(r"\bno\b|\bnope\b|\bnot\b|ノー|不|别|取消|算了|停|否", re.I)
 BYE = {"退出", "再见", "拜拜", "退出语音", "结束对话", "关闭助理"}
 NEW = {"清空对话", "新对话", "重新开始"}
 
@@ -411,7 +413,7 @@ NEW = {"清空对话", "新对话", "重新开始"}
 CONFIG = core.DATA / "config.json"
 DEFAULT_CONFIG = {
     "exit_password_sha256": "d9618d7a54484a367e528623ab98a9e3cc7b86c7c3f937ca3bc6f1088d9d9d7a",   # 退出常驻界面的密码（存的是 SHA-256，出厂密码是 bossa）；改密码：assistant --set-password
-    "sleep_model_minutes": 10,     # 休眠超过这么多分钟就把显卡上的大模型也停掉省电（唤醒要多等一分钟左右）；0 = 一直留着
+    "sleep_model_minutes": 0,      # 休眠多少分钟后把显卡上的大模型停掉。0 = 一休眠就停（唤醒时再加载，要等一会儿）；-1 = 一直留在显卡上（唤醒秒回）
     "echo_cancel": True,           # 回声消除：开着才能在 Bossa 说话时用声音打断它
     "tts_speed": 1.1,              # 说话速度
     "guest_mode": False,           # 访客模式总开关。关着时（默认）界面一启动就是完整功能，下面三项不起作用
@@ -581,7 +583,7 @@ def run(ui=None, res=None):
             if short_ok:   # 等确认时，一个“好”“行”也算数；自动语种没听出来就按中文再认一遍
                 if not (YES.search(text) or NO.search(text)):
                     text, lang = recognize(asr_zh, seg)
-                why = "" if (YES.search(text) or NO.search(text)) else "不是可以或不要"
+                why = "" if (YES.search(text) or NO.search(text)) else "不是 Yes 或 No"
             elif wake.is_bye(text):   # “Bye Bossa” 常被识别成日文假名，别让下面的语种过滤挡掉
                 why = ""
             elif lang not in SPEECH_LANGS:
@@ -670,7 +672,7 @@ def run(ui=None, res=None):
     def ask_confirm():
         spk.flush()
         ui.pop("confirm_answer", None)
-        for prompt in ("我要执行一个会改动电脑的操作，内容显示在屏幕上。可以吗？", "没听清，请说可以，或者不要。"):
+        for prompt in ("我要执行一个会改动电脑的操作，内容在屏幕上。同意请说 Yes，不同意请说 No。", "没听清。请说 Yes，或者 No。"):
             speak_and_wait(prompt)
             reply = listen(timeout=15, short_ok=True)
             console.print(f"  [dim]🎤 {reply or '（没有听到回答）'}[/dim]")

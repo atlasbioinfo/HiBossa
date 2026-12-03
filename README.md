@@ -10,10 +10,10 @@ Bossa 是一个跑在自己笔记本上的语音助理：整块屏幕是它的�
 - **随时打断**：Bossa 说话时直接开口就能打断它（靠 PipeWire 的回声消除，它听不到自己）；点一下屏幕或按空格也行。
 - **改掉听错的字**：点屏幕下方那句“你：……”，把识别错的字改掉，回车后按改好的重新回答；也可以直接打字提问。
 - **表情**：十几种表情（开心、好奇、惊讶、抱歉、担心、得意、害羞、专注、犯困……），跟着对话内容和它正在做的事变化。
-- **操作电脑**：以普通用户身份执行命令、读写文件、打开应用和网址、设提醒。只读命令直接执行，会改动系统的操作先念出来等你说“可以”。永远不用 sudo。
+- **操作电脑**：以普通用户身份执行命令、读写文件、打开应用和网址、设提醒。只读命令直接执行，会改动系统的操作先显示出来，等你说 “Yes”（或按回车）。永远不用 sudo。
 - **联网搜索**：`web_search` 查搜索引擎，`fetch_page` 读网页正文。
 - **本地知识库**：把 Markdown / 文本笔记放进知识库文件夹，Bossa 用多语言向量检索来回答“我之前那个实验结论是什么”这类问题。
-- **常驻模式**：平时黑屏并关掉显示器，休眠久了连显卡上的大模型也停掉；唤醒后自动拉起。退出要输密码。
+- **常驻模式**：平时黑屏并关掉显示器，显卡上的大模型也不加载；唤醒时才加载（约半分钟，`sleep_model_minutes` 设成 -1 可以一直留着）。退出要输密码。
 
 ## 组成
 
@@ -51,7 +51,7 @@ printf '#!/bin/sh\nexec "%s/.venv/bin/python" "%s/assistant.py" "$@"\n' "$PWD" "
 chmod +x ~/.local/bin/assistant
 cp systemd/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now vllm-assistant   # 第一次会下载模型
+systemctl --user start vllm-assistant   # 第一次会下载模型；不用 enable，Bossa 被叫醒时会自己拉起它
 ```
 
 vLLM 的版本是按老显卡驱动（535 / CUDA 12）选的；驱动够新的话可以用最新版，显存更大的话可以在 `systemd/vllm-assistant.service` 里换更大的模型。
