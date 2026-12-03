@@ -33,6 +33,10 @@ LOG = core.DATA / "wake.log"
 KEEP = DIR / "heard"             # 最近的候选片段录音，调试用
 KEEP_N = 60
 SAMPLES = 6                      # 录入时说几遍
+NEAR = 0.08                      # 文字对得上时，声纹可以比门槛低这么多（离电脑远、声音小的时候分数会掉到 0.45 上下）
+RETRY = 0.14                     # 十秒内连叫两次、两次声纹都只差这么一点，也算数
+LEARN = DIR / "learned.npz"      # 平时成功唤醒的声纹：让声纹慢慢适应实际使用时的距离和音量
+LEARN_N = 24
 SURE = 0.12                      # 声纹分数比门槛高出这么多时，不管识别出的文字
 MIN_S, MAX_S = 0.3, 2.5          # 唤醒词片段的长度范围（秒）
 # 语音识别对 “Hi Bossa” 可能给出的写法；录入时实际识别出的文字也会算进来
@@ -60,7 +64,10 @@ def text_like(text, known):
     if any(k and (k in t and len(t) <= len(k) + 6 or difflib.SequenceMatcher(None, t, k).ratio() >= 0.75) for k in known):
         return True
     # 前半句听岔了、但结尾像名字也算（实测 Hi Bossa 出过“父さん”）；反正后面还有声纹把关
-    return 3 <= len(t) <= 8 and any(difflib.SequenceMatcher(None, t[-len(n):], n).ratio() >= 0.6 for n in name_tails())
+    if 3 <= len(t) <= 8 and any(difflib.SequenceMatcher(None, t[-len(n):], n).ratio() >= 0.6 for n in name_tails()):
+        return True
+    # 只听到了名字（Hi 被吞掉）：“坊さ”对“坊さん”
+    return 2 <= len(t) <= 4 and any(difflib.SequenceMatcher(None, t, n).ratio() >= 0.8 for n in name_tails())
 
 
 def score(emb, owner):
@@ -136,7 +143,26 @@ def load_owner():
     if not (PRINT.exists() and META.exists()):
         return None
     meta = json.loads(META.read_text())
-    return np.load(PRINT)["emb"], meta
+    E = np.load(PRINT)["emb"]
+    try:
+        extra = np.load(LEARN)["emb"]
+        if extra.ndim == 2 and extra.shape[1] == E.shape[1]:
+            E = np.vstack([E, extra])
+    except (OSError, ValueError, KeyError):
+        pass
+    return E, meta
+
+
+def learn(emb):
+    """把一次很有把握的唤醒记下来（最多留最近 LEARN_N 条）。重新录入声纹时会清空。"""
+    try:
+        try:
+            old = np.load(LEARN)["emb"]
+        except (OSError, ValueError, KeyError):
+            old = np.zeros((0, len(emb)), dtype=np.float32)
+        np.savez(LEARN, emb=np.vstack([old, emb[None, :]])[-LEARN_N:].astype(np.float32))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- 录入
@@ -192,6 +218,7 @@ def enroll(ui, res=None):
     threshold = round(float(min(0.6, max(0.38, min(loo_kept) - 0.15))), 3)
     DIR.mkdir(parents=True, exist_ok=True)
     np.savez(PRINT, emb=E)
+    LEARN.unlink(missing_ok=True)
     for n, i in enumerate(keep):
         save_wav(DIR / f"enroll-{n}.wav", segs[i])
     META.write_text(json.dumps({"threshold": threshold, "texts": [texts[i] for i in keep],
@@ -234,6 +261,7 @@ def sleep_until_called(ui, res):
     minutes = voice.load_config()["sleep_model_minutes"]
     stop_at = None if minutes < 0 else time.time() + minutes * 60   # 到点把显卡上的大模型停掉；0 = 一休眠就停
     n = 0
+    near = {"t": 0.0, "like": False}   # 上一次“差一点”的唤醒尝试
     ui.update(mode="sleeping", user="", reply="", tool="", error=None)
     mic.unmute()
     _write_log("休眠")
@@ -256,9 +284,17 @@ def sleep_until_called(ui, res):
             continue
         text, _ = voice.recognize(asr, seg)
         like = text_like(text, known)
-        s = score(voice.voiceprint(spkm, seg), E)
-        # 文字像 + 声纹过门槛；或者声纹非常像（识别对不到一秒的英文名字很不稳，别让它卡住主人）
-        ok = (like and s >= threshold) or (s >= threshold + SURE and seconds <= 1.5)
+        emb = voice.voiceprint(spkm, seg)
+        s = score(emb, E)
+        # 文字像 + 声纹差不多；或者声纹非常像（识别对不到一秒的英文名字很不稳，别让它卡住主人）；
+        # 或者十秒内连叫了两次，两次都只差一点、至少一次文字对得上（第一次没叫醒，人自然会再叫一次）
+        ok = (like and s >= threshold - NEAR) or (s >= threshold + SURE and seconds <= 1.5)
+        now = time.time()
+        if not ok and s >= threshold - RETRY and now - near["t"] < 10 and (like or near["like"]):
+            ok = True
+        near = {"t": now, "like": like} if s >= threshold - RETRY else {"t": 0.0, "like": False}
+        if ok and like and s >= threshold:
+            learn(emb)
         n += 1
         save_wav(KEEP / f"{n % KEEP_N:02d}.wav", seg)
         _write_log(f"{seconds:.2f}s\t音量 {loud:.3f}\t文字 {'✓' if like else '✗'}\t声纹 {s:.2f}/{threshold}\t"
