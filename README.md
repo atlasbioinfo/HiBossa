@@ -7,7 +7,7 @@ Bossa 是一个跑在自己笔记本上的语音助理：整块屏幕是它的�
 ## 它能做什么
 
 - **语音对话**：麦克风一直开着，说完停一下就回答；不是对它说的话会被忽略。
-- **随时打断**：Bossa 说话时直接开口就能打断它（靠 PipeWire 的回声消除，它听不到自己）；点一下屏幕或按空格也行。
+- **随时打断**：Bossa 说话时直接开口就能打断它（靠 PipeWire 的回声消除，它听不到自己）；点一下屏幕或按空格也行。只是噪音的话它会停一下再接着说。
 - **改掉听错的字**：点屏幕下方那句“你：……”，把识别错的字改掉，回车后按改好的重新回答；也可以直接打字提问。
 - **表情**：十几种表情（开心、好奇、惊讶、抱歉、担心、得意、害羞、专注、犯困……），跟着对话内容和它正在做的事变化。
 - **操作电脑**：以普通用户身份执行命令、读写文件、打开应用和网址、设提醒。只读命令直接执行，会改动系统的操作先显示出来，等你说 “Yes”（或按回车）。永远不用 sudo。
@@ -25,7 +25,9 @@ Bossa 是一个跑在自己笔记本上的语音助理：整块屏幕是它的�
 | `wake.py` | “Hi Bossa” 声纹唤醒、录入声纹、常驻循环 |
 | `knowledge.py` | 联网搜索和本地知识库 |
 | `install_models.py` | 下载语音模型 |
+| `eval_tools.py` | 工具使用能力的小测验（干跑，不改动电脑） |
 | `systemd/` | 两个用户级服务的示例 |
+| `docs/` | 开发记录：每一阶段的目的、方法、结果、踩坑和经验 |
 
 用到的模型：Qwen3-4B-AWQ（[vLLM](https://github.com/vllm-project/vllm) 提供 OpenAI 兼容接口）；SenseVoice、MeloTTS、Silero VAD、3D-Speaker CAM++（都通过 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 在 CPU 上跑）；paraphrase-multilingual-mpnet-base-v2（知识库向量，[fastembed](https://github.com/qdrant/fastembed)）。
 

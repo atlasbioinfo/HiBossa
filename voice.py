@@ -139,6 +139,7 @@ class Speaker:
         self.text_q = queue.Queue()
         self.audio_q = queue.Queue()
         self.player = None
+        self.paused = False   # 暂停：疑似有人插话，先闭嘴等判断；不是的话从被掐断的那一句重新说起
         self.now = None   # 正在播放的 (int16 样本, 采样率, 开始时间)，给界面做口型用
         threading.Thread(target=self._synth, daemon=True).start()
         threading.Thread(target=self._play, daemon=True).start()
@@ -194,11 +195,17 @@ class Speaker:
         while True:
             gen, rate, pcm = self.audio_q.get()
             try:
-                if gen == self.gen:
+                while gen == self.gen:
+                    if self.paused:
+                        time.sleep(0.03)
+                        continue
                     self.player = subprocess.Popen(["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"],
                                                    stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
                     self.now = (np.frombuffer(pcm, dtype="<i2"), rate, time.time())
                     self.player.communicate(pcm)
+                    self.player = self.now = None
+                    if not self.paused:   # 正常播完；如果是被暂停掐断的，回到循环开头等着，继续后把这一句重说一遍
+                        break
             except Exception as e:
                 console.print(f"[red]播放出错：{e}[/red]")
             finally:
@@ -230,8 +237,21 @@ class Speaker:
             time.sleep(0.03)
         return True
 
+    def pause(self):
+        self.paused = True
+        player = self.player
+        if player:
+            try:
+                player.kill()
+            except OSError:
+                pass
+
+    def resume(self):
+        self.paused = False
+
     def stop(self):
         self.gen += 1
+        self.paused = False
         self.buf = ""
         self.fresh = True
         player = self.player
@@ -398,6 +418,9 @@ IGNORE = "【忽略】"   # 大模型判断“这句不是对我说的”时输�
 # 插话检测：Bossa 说话时听的是消掉回声的那路麦克风，它自己的声音只剩很小的残余。
 # 最近 12 帧（0.4 秒）里有 BARGE_FRAMES 帧的音量超过 BARGE_LOUD（且明显高于残余水平），就算用户开口了。
 # 不用 VAD 来判断：回声消除在两边同时说话时会把人声压得断断续续，VAD 经常认不出来。
+PROBE_SECONDS = 1.3     # 疑似插话后最多停下来听这么久；没听出人声就接着说
+PROBE_SPEECH = 0.55     # 这期间连续这么久被判定为人声，就算真的插话
+STOP_WORDS = re.compile(r"停|等一下|等等|别说|不用说|够了|好了|闭嘴|安静|\bstop\b|\bwait\b|ストップ", re.I)
 BARGE_FRAMES = 6
 BARGE_LOUD = 0.012
 KEEP_DEBUG = 200     # 保留最近多少段录音供排查
@@ -619,7 +642,7 @@ def run(ui=None, res=None):
         return done
 
     # ---- 打断：回答（生成 + 朗读）期间有个小线程盯着三件事——用户开口、点屏幕 / 按空格、点开修改框
-    turn = {"on": False, "why": "", "alive": True}
+    turn = {"on": False, "why": "", "alive": True, "probing": False, "heard": None}
     stat = {"frames": 0, "peak": 0.0}   # 这一轮里麦克风最响的情况，记进日志，调门槛用
 
     def arm():
@@ -627,9 +650,46 @@ def run(ui=None, res=None):
         ui["emotion"] = ("", 0)
         ui.pop("stop", None)
         stat.update(frames=0, peak=0.0)
-        turn.update(on=True, why="")
+        turn.update(on=True, why="", heard=None)
         if barge_ok:
             mic.unmute()
+
+    def probe():
+        """麦克风突然响了：先闭嘴（只是暂停，回答还在后台继续生成），花一两秒听听是不是真有人在说话。
+        是 → 返回打断的原因；只是关门、咳嗽、敲键盘这类噪音 → 返回空，外面会从断掉的那句接着说。"""
+        spk.pause()
+        mic.rewind()
+        t0, speech_since = time.time(), None
+        while time.time() - t0 < PROBE_SECONDS or (speech_since and time.time() - t0 < PROBE_SECONDS + 1):
+            time.sleep(0.04)
+            if ui.pop("stop", None):
+                return "点击"
+            if ui.get("editing"):
+                return "修改"
+            if ui.get("quit") or not turn["alive"]:
+                return "退出"
+            try:
+                seg = mic.segments.get_nowait()
+            except queue.Empty:
+                seg = None
+            if seg is not None:
+                text, why = judge(seg)
+                if not why:
+                    turn["heard"] = text       # 一整句已经说完了：直接当作下一句
+                    return "插话"
+                if len(seg) / RATE >= 0.25 and loudness(seg) >= MIN_LOUD and STOP_WORDS.search(text or recognize(asr, seg)[0]):
+                    turn["heard"] = ""         # “停”“等一下”：太短成不了一句话，但意思很清楚
+                    return "插话"
+                console.print(f"[dim]  （麦克风响了一下，不是说话：{why}{'：' + text if text else ''}）[/dim]")
+                speech_since = None
+                continue
+            if mic.vad.is_speech_detected():
+                speech_since = speech_since or time.time()
+                if time.time() - speech_since > PROBE_SPEECH:
+                    return "插话"              # 持续在说：是真的插话，让他说完
+            else:
+                speech_since = None
+        return ""
 
     def watcher():
         while turn["alive"] and not ui.get("quit"):
@@ -646,8 +706,15 @@ def run(ui=None, res=None):
                 stat["frames"] = max(stat["frames"], n)
                 stat["peak"] = max(stat["peak"], max(mic.recent, default=0))
                 if n >= BARGE_FRAMES:
-                    why = "插话"
-                    mic.rewind()
+                    turn.update(on=False, probing=True)
+                    try:
+                        why = probe()
+                    finally:
+                        turn["probing"] = False
+                    if not why:            # 只是噪音：接着说
+                        spk.resume()
+                        turn["on"] = True
+                        continue
             if why:
                 turn.update(on=False, why=why)
                 core.state["cancel"] = True
@@ -742,6 +809,7 @@ def run(ui=None, res=None):
 
     keep = False      # 上一轮是被插话打断的：那句话已经在录了
     pending = None    # 用户在修改框里打好的一句话
+    pending_voice = None   # 插话时已经听完的一句话
     try:
         while True:
             typed = False
@@ -755,6 +823,8 @@ def run(ui=None, res=None):
                 pending = r["text"].strip()
             if pending is not None:
                 text, pending, typed = pending, None, True
+            elif pending_voice:
+                text, pending_voice = pending_voice, None
             else:
                 console.print("[dim]🎤 正在听…[/dim]")
                 try:
@@ -830,6 +900,10 @@ def run(ui=None, res=None):
                 speak_and_wait("好了，请再说一遍。")
                 continue
             speak_and_wait()
+            while turn["probing"]:          # 正在判断是不是插话：等结果；如果只是噪音，回来把剩下的说完
+                time.sleep(0.03)
+                if not turn["probing"]:
+                    speak_and_wait()
             if ui.get("emotion", ("",))[0]:
                 ui["emotion"] = (ui["emotion"][0], time.time())   # 说完后表情再留两三秒
             turn["on"] = False
@@ -839,7 +913,10 @@ def run(ui=None, res=None):
                 console.print(f"\n[dim]  （被打断：{why}）[/dim]")
             if barge_ok:
                 console.print(f"[dim]  （这一轮麦克风：最多 {stat['frames']}/12 帧过线，峰值 {stat['peak']:.3f}，残余水平 {mic.floor:.4f}）[/dim]")
-            if why == "插话":
+            if why == "插话" and turn["heard"]:
+                pending_voice = turn["heard"]   # 判断插话时他那句已经说完并识别好了
+                mic.mute()
+            elif why == "插话":
                 keep = True      # 麦克风不关：他正在说的这句就是下一句
             else:
                 mic.mute()
