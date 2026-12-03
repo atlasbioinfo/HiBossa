@@ -3,6 +3,7 @@
 链路：arecord → Silero VAD（断句）→ SenseVoice（识别）→ assistant.answer → MeloTTS（合成）→ aplay
 助理说话时暂停收音，避免它听到自己的声音。
 """
+import collections
 import os
 import queue
 import re
@@ -299,10 +300,16 @@ def start_echo_cancel():
 class Mic:
     """后台线程持续读麦克风并做 VAD，把说完的每一句（float32 数组）放进 self.segments。"""
 
+    window_guess = 512
+
     def __init__(self, source=None):
         self.source = source   # PipeWire 节点名；None = 系统默认麦克风
-        self.speech_run = 0.0  # VAD 已经连续判定“有人在说话”多少秒、其间最大的音量：用来发现用户插话
+        self.speech_run = 0.0  # VAD 已经连续判定“有人在说话”多少秒、其间最大的音量
         self.speech_peak = 0.0
+        self.recent = collections.deque(maxlen=12)    # 最近 12 帧（约 0.4 秒）每帧的音量：用来发现用户插话
+        self.floor = 0.002                            # 安静时（含 Bossa 自己说话被消掉后的残余）的音量水平
+        self.ring = collections.deque(maxlen=int(1.0 * RATE / self.window_guess))   # 最近 1 秒的声音，插话时回放给 VAD
+        self._rewind = False
         self.vad, self.window = load_vad()
         self.segments = queue.Queue()
         self.muted = True
@@ -332,10 +339,22 @@ class Mic:
             if self.muted:
                 self.hearing = False
                 self.speech_run = self.speech_peak = 0.0
+                self.recent.clear()
                 continue
+            rms = float(np.sqrt(np.mean(x * x)))
+            self.recent.append(rms)
+            if rms < 0.01:
+                self.floor = 0.98 * self.floor + 0.02 * rms
+            if self._rewind:   # 刚发现插话：VAD 可能没赶上这句话的开头，把最近一秒重新喂给它
+                self._rewind = False
+                self.vad.reset()
+                while not self.vad.empty():
+                    self.vad.pop()
+                for old in list(self.ring):
+                    self.vad.accept_waveform(old)
+            self.ring.append(x)
             self.vad.accept_waveform(x)
             self.hearing = self.vad.is_speech_detected()
-            rms = float(np.sqrt(np.mean(x * x)))
             if self.hearing:
                 self.speech_run += len(x) / RATE
                 self.speech_peak = max(self.speech_peak, rms)
@@ -345,6 +364,14 @@ class Mic:
             while not self.vad.empty():
                 self.segments.put(np.array(self.vad.front.samples, dtype=np.float32))
                 self.vad.pop()
+
+    def loud_frames(self, floor_times=5.0):
+        """最近约 0.4 秒里，有几帧明显比安静时响。"""
+        gate = max(BARGE_LOUD, floor_times * self.floor)
+        return sum(r > gate for r in list(self.recent))
+
+    def rewind(self):
+        self._rewind = True
 
     def mute(self):
         self.muted = True
@@ -367,8 +394,11 @@ MAX_GATE = 0.045     # 门槛上限。实测对着电脑正常说话是 0.047~0.
 SPEECH_LANGS = {"zh", "en", "yue"}
 SLEEP = "【休眠】"    # 大模型判断“用户在道别”时输出它
 IGNORE = "【忽略】"   # 大模型判断“这句不是对我说的”时输出它，见 assistant.VOICE_RULES
-BARGE_SECONDS = 0.25  # Bossa 说话时，麦克风里连续这么久有人声、且音量过 BARGE_LOUD，就算用户插话
-BARGE_LOUD = 0.02
+# 插话检测：Bossa 说话时听的是消掉回声的那路麦克风，它自己的声音只剩很小的残余。
+# 最近 12 帧（0.4 秒）里有 BARGE_FRAMES 帧的音量超过 BARGE_LOUD（且明显高于残余水平），就算用户开口了。
+# 不用 VAD 来判断：回声消除在两边同时说话时会把人声压得断断续续，VAD 经常认不出来。
+BARGE_FRAMES = 6
+BARGE_LOUD = 0.012
 KEEP_DEBUG = 200     # 保留最近多少段录音供排查
 
 YES = re.compile(r"可以|好|行|是的|对|确认|执行|同意|允许|没问题|yes|ok|sure", re.I)
@@ -582,11 +612,13 @@ def run(ui=None, res=None):
 
     # ---- 打断：回答（生成 + 朗读）期间有个小线程盯着三件事——用户开口、点屏幕 / 按空格、点开修改框
     turn = {"on": False, "why": "", "alive": True}
+    stat = {"frames": 0, "peak": 0.0}   # 这一轮里麦克风最响的情况，记进日志，调门槛用
 
     def arm():
         said.update(raw="", started=False)
         ui["emotion"] = ("", 0)
         ui.pop("stop", None)
+        stat.update(frames=0, peak=0.0)
         turn.update(on=True, why="")
         if barge_ok:
             mic.unmute()
@@ -601,8 +633,13 @@ def run(ui=None, res=None):
                 why = "点击"
             elif ui.get("editing"):
                 why = "修改"
-            elif barge_ok and not mic.muted and mic.speech_run >= BARGE_SECONDS and mic.speech_peak >= BARGE_LOUD:
-                why = "插话"
+            elif barge_ok and not mic.muted:
+                n = mic.loud_frames()
+                stat["frames"] = max(stat["frames"], n)
+                stat["peak"] = max(stat["peak"], max(mic.recent, default=0))
+                if n >= BARGE_FRAMES:
+                    why = "插话"
+                    mic.rewind()
             if why:
                 turn.update(on=False, why=why)
                 core.state["cancel"] = True
@@ -791,6 +828,8 @@ def run(ui=None, res=None):
             core.state["cancel"] = False
             if why:
                 console.print(f"\n[dim]  （被打断：{why}）[/dim]")
+            if barge_ok:
+                console.print(f"[dim]  （这一轮麦克风：最多 {stat['frames']}/12 帧过线，峰值 {stat['peak']:.3f}，残余水平 {mic.floor:.4f}）[/dim]")
             if why == "插话":
                 keep = True      # 麦克风不关：他正在说的这句就是下一句
             else:
